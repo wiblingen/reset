@@ -1,0 +1,1541 @@
+#!/bin/bash
+
+source /usr/local/sbin/.wpsd-common-funcs
+
+if [ "$(id -u)" != "0" ]; then
+  exit 1
+fi
+
+OptIntoDiags_value=${OptIntoDiags_value:-true}
+if [ "$OptIntoDiags_value" != 'true' ] ; then
+    exit 1
+fi
+
+chmod +x /etc/rc.local
+
+uaStr="WPSD Server-Side Slipstream Task"
+gitUaStr="WPSD Server-Side Slipstream Task"
+DISPLAY_VALUE=$(grep 'Display=' /etc/mmdvmhost | cut -d'=' -f2)
+
+# set global DVM cast var
+castResult=$(isDVmegaCast)
+
+TIMERS=(
+    "wpsd-nightly-tasks.timer"
+    "wpsd-running-tasks.timer"
+    "wpsd-hostfile-update.timer"
+)
+for TIMER in "${TIMERS[@]}"; do
+    # Check if the timer is enabled
+    if ! systemctl is-enabled --quiet "$TIMER"; then
+        systemctl enable "$TIMER"
+        systemctl start "$TIMER"
+    fi
+done
+
+# legacy cleanups 2/2025
+if [ -f '/etc/dstar-radio.dstarrepeater' ] ; then
+    rm -f /etc/dstar-radio.dstarrepeater
+fi
+if [ -f '/etc/dstarrepeater' ] ; then
+    rm -f /etc/dstarrepeater
+fi
+
+# 6/4/23 Ensure we can update successfully:
+find /usr/local/sbin -type f -exec chattr -i {} +
+find /usr/local/sbin -type d -exec chattr -i {} +
+find /usr/local/bin -type f -exec chattr -i {} +
+find /usr/local/bin -type d -exec chattr -i {} +
+find /var/www/dashboard -type f -exec chattr -i {} +
+find /var/www/dashboard -type d -exec chattr -i {} +
+chattr -R -i /usr/local > /dev/null 2>&1
+chattr -R -i /var/www > /dev/null 2>&1
+#
+
+# 5/30/23: ensure www perms are correct:
+cd /var/www/dashboard && chmod 755 `find  -type d`
+chown -R www-data:pi-star /var/www/dashboard
+#
+
+# profile manager cleanups and updates
+find /etc/WPSD_config_mgr/ -type f -name "*.php" -exec rm -f {} +
+config_value=$(cat /etc/.WPSD_config)
+target_dir="/etc/WPSD_config_mgr/$config_value"
+target_file="$target_dir/WPSD-Dashboard-Config.ini"
+if [[ ! -f "$target_file" ]]; then
+  cp /etc/WPSD-Dashboard-Config.ini "$target_file" > /dev/null 2>&1
+fi
+
+# ensure perms for git repos
+if ! grep -q 'safe' /root/.gitconfig > /dev/null 2>&1 ; then
+    git config --global --add safe.directory /var/www/dashboard > /dev/null 2>&1
+    rm -rf /var/www/dashboard/.git/index.lock
+    git config --global --add safe.directory /usr/local/bin > /dev/null 2>&1
+    rm -rf /usr/local/bin/.git/index.lock
+    git config --global --add safe.directory /usr/local/sbin > /dev/null 2>&1
+    rm -rf /usr/local/sbin/.git/index.lock
+fi
+
+# dvmega cast-specific stuff
+if [ "$castResult" == "true" ]; then
+    if ! grep -q 'cast' /root/.gitconfig > /dev/null 2>&1 ; then
+	git config --global --add safe.directory /opt/cast > /dev/null 2>&1
+    fi
+fi
+
+# rc.local
+if grep -q 'wpsd-sys-cache' /etc/rc.local ; then
+    sed -i 's|# cache hw info|# start running tasks|; s|/usr/local/sbin/.wpsd-sys-cache|systemctl start wpsd-running-tasks.service|' /etc/rc.local
+fi
+
+# migrate legacy network info URLs
+# 
+# 10/23 W0CHP
+files=(
+  /etc/dmrgateway
+  /etc/ysfgateway
+  /etc/p25gateway
+  /etc/nxdngateway
+  /etc/ircddbgateway
+  /etc/mmdvmhost
+  /etc/nxdn2dmr
+  /etc/ysf2dmr
+  /etc/ysf2nxdn
+  /etc/ysf2p25
+  /etc/WPSD_config_mgr/*/*
+)
+
+old_url="http://www.mw0mwz.co.uk/pi-star/"
+new_url="https://wpsd.radio"
+
+for file in "${files[@]}"; do
+  if [[ -f "$file" ]]; then
+    if grep -qi "$old_url" "$file"; then
+      file_content=$(<"$file")
+      
+      if [[ $file_content == *'URL='* || $file_content == *'url='* ]]; then
+        new_content="${file_content//URL=/URL=}"
+        new_content="${new_content//url=/url=}"
+        new_content="${new_content//$old_url/$new_url}"
+
+        # Only write back if content changed
+        if [[ "$file_content" != "$new_content" ]]; then
+          echo -n "$new_content" > "$file"
+          echo "Updated URL in $file"
+        fi
+      fi
+    fi
+  fi
+done
+for file in "${files[@]}"; do
+  if [[ -f "$file" ]]; then
+    file_content=$(<"$file")
+    new_content="${file_content//_W0CHP-PiStar-Dash/_WPSD}"
+
+    # Only write back if content changed
+    if [[ "$file_content" != "$new_content" ]]; then
+      echo -n "$new_content" > "$file"
+      echo "Updated _W0CHP-PiStar-Dash in $file"
+    fi
+  fi
+done
+#
+
+SERVICE_NAME="mmdvmhost.service"
+STATUS=$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null)
+if [[ "$STATUS" == "enabled" ]]; then
+    systemctl disable mmdvmhost.service > /dev/null 2>&1
+fi
+
+# default loc.
+FILE="/etc/mmdvmhost"
+if grep -Eq 'Latitude=(0\.0|44\.12769[12])' "$FILE" && grep -Eq 'Longitude=(0\.0|-91\.762659)' "$FILE"; then
+    sed -i -E '
+        s/Latitude=(0\.0|44\.12769[12])/Latitude=0/g;
+        s/Longitude=(0\.0|-91\.762659)/Longitude=0/g
+    ' "$FILE"
+fi
+NEW_LAT="0"
+NEW_LONG="0"
+TMP_FILE=$(mktemp)
+sed -E '
+  # Match Latitude= lines and validate the value
+  /Latitude=/ {
+    # If Latitude is a single digit or multi-digit number (but not 0), replace it
+    /Latitude=[^0-9]*[1-9][0-9]*$/ {  
+      s|Latitude=.*|Latitude='"$NEW_LAT"'|
+    }
+    # If Latitude contains invalid decimal format (multiple decimal points or commas)
+    /Latitude=[^0-9]*([0-9]+,|[^.]*\.[^0-9]*\.[^0-9]*)/ {  
+      s|Latitude=.*|Latitude='"$NEW_LAT"'|
+    }
+  }
+  # Match Longitude= lines and validate the value
+  /Longitude=/ {
+    # If Longitude is a single digit or multi-digit number (but not 0), replace it
+    /Longitude=[^0-9]*[1-9][0-9]*$/ {
+      s|Longitude=.*|Longitude='"$NEW_LONG"'|
+    }
+    # If Longitude contains invalid decimal format (multiple decimal points or commas)
+    /Longitude=[^0-9]*([0-9]+,|[^.]*\.[^0-9]*\.[^0-9]*)/ {
+      s|Longitude=.*|Longitude='"$NEW_LONG"'|
+    }
+  }
+' "$FILE" > "$TMP_FILE"
+if ! cmp -s "$TMP_FILE" "$FILE"; then
+  mv "$TMP_FILE" "$FILE"
+  chmod 644 "$FILE"
+fi
+
+# Armbian for NanoPi Neo handling..
+if [ -f "$armbian_env_file" ] && [[ $(grep "console=serial" $armbian_env_file) ]] ; then
+    sed -i '/console=serial/d' $armbian_env_file
+    if [ -f '/etc/network/if-pre-up.d/static-mac' ] ; then
+	rm -rf /etc/network/if-pre-up.d/static-mac
+    fi
+fi
+# ensure serial port exists by creating it during bootup in rc.local...
+ttyama0_line="# NanoPi serial ports:"
+ttyama0_line+="\nmknod \"/dev/ttyAMA0\" c 4 65"
+ttyama0_line+="\nchown .dialout /dev/ttyAMA0"
+ttyama0_line+="\nchmod 660 /dev/ttyAMA0\n"
+ssh_keys_line="# AutoGenerate SSH keys if they are missing"
+if [ -f "$armbian_env_file" ] && ! grep -q "ttyAMA0" "$rc_local_file"; then
+    sed -i "/$ssh_keys_line/i $ttyama0_line" "$rc_local_file"
+fi
+# disable armbian-centric cron jobs...
+cronfiles=(
+    "/etc/cron.d/armbian-truncate-logs"
+    "/etc/cron.d/armbian-check-battery"
+    "/etc/cron.d/armbian-updates"
+    "/etc/cron.weekly/armbian-quotes"
+    "/etc/cron.daily/armbian-ram-logging"
+)
+backup_destination="/root/armbian/cron/"
+for file in "${cronfiles[@]}"; do
+    if [ -e "$file" ]; then
+        original_path=$(dirname "$file")
+        file_name=$(basename "$file")
+        mkdir -p "$backup_destination$original_path"
+        mv "$file" "$backup_destination$original_path/$file_name"
+    fi
+done
+# disable UA motd messages:
+if [ -f "$armbian_env_file" ] ; then
+    if [ -f '/etc/update-motd.d/92-unattended-upgrades' ] ; then
+	mkdir -p /root/armbian/etc_update-motd.d
+	mv /etc/update-motd.d/92-unattended-upgrades /root/armbian/etc_update-motd.d
+    fi
+fi
+# disable armbian zram
+if [ -f "$armbian_env_file" ] ; then
+    if ! `systemctl status armbian-zram-config.service | grep -q masked` ; then
+	systemctl stop armbian-zram-config.service
+	systemctl disable armbian-zram-config.service
+	systemctl mask armbian-zram-config.service
+    fi
+fi
+if [ -f "$armbian_env_file" ] && [[ $(grep 'armbian-ramlog' /etc/systemd/system/logrotate.service) ]] ; then
+    sed -i '/armbian-ramlog/d' /etc/systemd/system/logrotate.service
+    rm -rf /var/log.hdd
+    systemctl daemon-reload
+    systemctl restart logrotate.service
+fi
+# setup armbian holds for unattended ups...
+if [ -f "$armbian_env_file" ]; then
+    apt-mark hold \
+	base-files \
+	hostapd \
+        armbian-bsp-cli-nanopineo-current \
+        armbian-bsp-cli-nanopineo \
+        linux-u-boot-nanopineo-edge \
+        linux-dtb-edge-sunxi \
+        linux-image-edge-sunxi \
+        armbian-firmware-full \
+        armbian-firmware > /dev/null 2>&1
+fi
+# cleanup NanoPi modprobing
+if [ -f "$armbian_env_file" ] && [[ $(grep 'modprobe -r rtl8' $rc_local_file) ]] ; then
+    sed -i '/modprobe -r rtl8/d' $rc_local_file
+fi
+if [ -f "$armbian_env_file" ] && [[ $(grep 'modprobe -r leds_' $rc_local_file) ]] ; then
+    sed -i '/modprobe -r leds_/d' $rc_local_file
+fi
+# random eth0 mac fix/reversion for new Nano Pi DTBs: 8/24 W0CHP
+if [ -f "$armbian_env_file" ] ; then
+    if grep -q 'ethaddr' $armbian_env_file ; then
+	sed -i '/ethaddr/d' $armbian_env_file
+	#reboot
+    fi
+    if [ -f "/etc/network/if-pre-up.d/static-mac" ] ; then
+	rm -rf /etc/network/if-pre-up.d/static-mac
+	#reboot
+    fi
+fi
+# get more modern kernel and dtb's for NanoPi in DVM casts & euronodes; 8/24 W0CHP
+if [ -f "$armbian_env_file" ] ; then
+    if dpkg-query -l | grep -q "nanopi" ; then
+        if grep -q "dvmpi" /etc/dstar-radio.mmdvmhost ; then
+            if uname -r | grep -q "6.6." ; then
+                apt update
+                apt -y autoremove
+                apt -y clean
+                apt -y autoclean
+                apt -y upgrade
+                apt -y remove --purge --allow-change-held-packages linux-u-boot-nanopineo-edge linux-image-edge-sunxi linux-dtb-edge-sunxi
+                apt -y install --reinstall --allow-change-held-packages linux-u-boot-nanopineo-edge linux-image-edge-sunxi linux-dtb-edge-sunxi
+                apt -y autoremove
+                apt -y clean
+                apt -y autoclean
+                #reboot
+            fi
+        fi
+    fi
+fi
+
+# ensure gpsd is only enabled by the user:
+#if ! `systemctl status gpsd.socket | grep -q masked` && [ `sed -n '/^\[GPSD\]/,/^\[/p' /etc/dmrgateway | grep "^Enable" | awk -F '=' '{print $2}'` == 0 ] ; then
+#    systemctl stop gpsd.service > /dev/null 2>&1
+#    systemctl stop gpsd.socket > /dev/null 2>&1
+#    systemctl disable gpsd.service > /dev/null 2>&1
+#    systemctl disable gpsd.socket > /dev/null 2>&1
+#    systemctl mask gpsd.service > /dev/null 2>&1
+#    systemctl mask gpsd.socket > /dev/null 2>&1
+#fi
+
+# NanoPi/Armbian vnstat & late-init wlan handling:
+if [ -f "$armbian_env_file" ] ; then
+    if ip link show eth0 | grep -q "state UP" ; then
+	:
+    else 
+	# Check if there's an active network connection on wlan0
+	if ip link show wlan0 | grep -q "state UP" ; then
+	    # Check if the error message is present for wlan0
+	    if vnstat -i wlan0 2>&1 | grep -q "Error: Interface \"wlan0\" not found in database." ; then
+		service vnstat stop
+		rm -f /var/lib/vnstat/*
+		service vnstat start
+	    fi
+	fi
+    fi
+fi
+
+# cleanup DMRgw X-mode decrips...
+if grep -q '_Cross-over' /etc/dmrgateway ; then
+    sed -i 's/_Cross-over/_Cross-Mode/g' /etc/dmrgateway
+fi
+
+# use WPSD TG as sample in ysf2dmr
+if grep -q 'StartupDstId=31672' /etc/ysf2dmr ; then
+    sed -i 's/StartupDstId=31672/StartupDstId=3170603/g' /etc/ysf2dmr
+fi
+
+conn_check
+
+# new wpsd resetter if not installed in base- 11/2025 W0CHP
+if [ ! -e '/sbin/reset-wpsd' ] ; then
+	curl -Ls -A "WPSD Slipstream Server-Side WPSD-Reset Installer" -o /sbin/reset-wpsd "${SUPPORTING_FILES_REPO}/reset-wpsd"
+    chmod +x /sbin/reset-wpsd
+elif ! grep -q 'local resetter' /sbin/reset-wpsd ; then
+	curl -Ls -A "WPSD Slipstream Server-Side WPSD-Reset Installer" -o /sbin/reset-wpsd "${SUPPORTING_FILES_REPO}/reset-wpsd"
+    chmod +x /sbin/reset-wpsd
+elif ! grep -q 'root' /sbin/reset-wpsd ; then
+	curl -Ls -A "WPSD Slipstream Server-Side WPSD-Reset Installer" -o /sbin/reset-wpsd "${SUPPORTING_FILES_REPO}/reset-wpsd"
+    chmod +x /sbin/reset-wpsd
+elif ! grep -q 'Cuccio' /sbin/reset-wpsd ; then
+	curl -Ls -A "WPSD Slipstream Server-Side WPSD-Reset Installer" -o /sbin/reset-wpsd "${SUPPORTING_FILES_REPO}/reset-wpsd"
+    chmod +x /sbin/reset-wpsd
+fi
+
+# dvmega cast-specific stuff
+if [ "$castResult" == "true" ]; then
+    # ensure avrdude conf. is installed for radio/hotspot mgmt.
+    if [ ! -f '/etc/avrdude.conf' ] ; then
+	declare -a CURL_OPTIONS=('-Ls' '-A' "Server-Side Slipstream-Task AVRdude $uaStr")
+	curl "${CURL_OPTIONS[@]}" -o /etc/avrdude.conf https://wpsd-swd.w0chp.net/WPSD-SWD/DVMega-Cast/raw/branch/master/etc/avrdude.conf
+    fi
+    # remove legacy stuff
+    if [ -f '/usr/local/cast/etc/preset.txt' ] ; then
+        rm -f /usr/local/cast/etc/preset.txt
+    fi
+
+    # ensure configs always have proper perms
+    chmod 775 /usr/local/cast/etc
+    chown -R www-data:pi-star /usr/local/cast/etc
+    chmod 664 /usr/local/cast/etc/*
+
+    # www is a symlink so get main perms setup
+    chmod 775 /opt/cast/usr-local-cast-www
+    chmod 775 /opt/cast/usr-local-cast-www/cast-firmware/fw
+    chown -R www-data:www-data /opt/cast/usr-local-cast-www
+fi
+
+# Update OLED C-lib to new version that supports RPI4:
+# 8/2023 - W0CHP
+#
+lib_path="/usr/local/lib/libArduiPi_OLED.so.1.0"
+target_timestamp=$(date -d "2023-08-20" +%s)
+timestamp=$(stat -c %Y "$lib_path" 2>/dev/null)
+size=$(stat -c %s "$lib_path" 2>/dev/null)
+threshold_size=63896
+if [[ $(/usr/local/sbin/.wpsd-platform-detect) != *"sun8i"* ]]; then
+    if [ -n "$timestamp" ] && [ -n "$size" ]; then
+	if [ "$timestamp" -lt "$target_timestamp" ] && [ "$size" -lt "$threshold_size" ]; then
+	    mv /usr/local/lib/libArduiPi_OLED.so.1.0 /usr/local/lib/libArduiPi_OLED.so.1.0.bak
+	    rm -f /usr/local/lib/libArduiPi_OLED.so.1
+ 	    declare -a CURL_OPTIONS=('-Ls' '-A' "libArduiPi_OLED.so updater $uaStr")
+	    curl "${CURL_OPTIONS[@]}" -o /usr/local/lib/libArduiPi_OLED.so.1.0 "${SUPPORTING_FILES_REPO}/libArduiPi_OLED.so.1.0"
+	    ln -s /usr/local/lib/libArduiPi_OLED.so.1.0 /usr/local/lib/libArduiPi_OLED.so.1
+	    systemctl restart mmdvmhost.service
+        else
+	    :
+        fi
+    else
+	echo "$lib_path not found or unable to get its information."
+    fi
+fi
+# fix for weird symlink issue
+libOLEDlibsymlink="libArduiPi_OLED.so.1"
+libOLEDoldTarget="libArduiPi_OLED.so.1.0.bak"
+libOLEDfull_path="/usr/local/lib/$libOLEDlibsymlink"
+if [ -L "$libOLEDfull_path" ]; then
+    actual_target=$(readlink -f "$libOLEDfull_path")
+    if [ "$actual_target" == "/usr/local/lib/$libOLEDoldTarget" ]; then
+	rm -f $libOLEDfull_path
+	ln -s /usr/local/lib/libArduiPi_OLED.so.1.0 /usr/local/lib/libArduiPi_OLED.so.1
+        systemctl restart mmdvmhost.service
+    fi
+fi
+#
+
+# Update /etc/issue - 5/2025 W0CHP
+#
+if ! grep -q 'Chip Cuccio' /etc/issue ; then
+    declare -a CURL_OPTIONS=('-Ls' '-A' "/etc/issue updater (slipstream) $uaStr")
+    curl "${CURL_OPTIONS[@]}" -o /etc/issue "${SUPPORTING_FILES_REPO}/issue"
+fi
+#
+
+# Clean up defunct cron jobs - 8/2025 W0CHP
+if [ "${OS_VER}" -ge 12 ]; then
+    if [ -f /etc/cron.daily/wpsd-daily ] ; then
+        rm -f /etc/cron.daily/wpsd-daily
+    fi
+    if [ -f /etc/cron.hourly/wpsd-hourly ] ; then
+        rm -f /etc/cron.hourly/wpsd-hourly
+    fi
+fi
+
+# remove exim for trixie - 8/2025 W0CHP
+if [ "${OS_VER}" -ge 13 ]; then
+    if dpkg-query -l | grep -q "exim" ; then
+        apt-get -y remove --purge exim*
+    fi
+fi
+
+# buster backports is no more for sun8i - 9/3/2025 W0CHP
+if [ -f "$armbian_env_file" ] ; then
+    if [ -f "/etc/apt/sources.list.d/buster-backports.list" ] ; then
+        rm -f /etc/apt/sources.list.d/buster-backports.list
+        apt-get update
+    fi
+fi
+
+shopt -s nullglob
+hostfiles=(/root/*Hosts.txt)
+if [[ ${#hostfiles[@]} -gt 0 ]] && grep -q 'Pi-Star' "${hostfiles[@]}"; then
+    sed -i -e '/Andy Taylor/d' -e '/G4KLX/d' -e 's/Pi-Star //g' -e '/John Fields/d' "${hostfiles[@]}"
+fi
+
+# bootstrap core
+#sbin_repo_path="/usr/local/sbin"
+#cd "$sbin_repo_path" || { echo "Failed to change directory to $sbin_repo_path"; exit 1; }
+#git update-index --assume-unchanged pistar-firewall
+#GIT_HTTP_CONNECT_TIMEOUT="10" GIT_HTTP_USER_AGENT="Server-Side sbin Update bootstrap ${gitUaStr}" git pull origin master > /dev/null 2>&1
+#web_repo_path="/var/www/dashboard"
+#cd "$web_repo_path" || { echo "Failed to change directory to $web_repo_path"; exit 1; }
+#GIT_HTTP_CONNECT_TIMEOUT="10" GIT_HTTP_USER_AGENT="Server-Side webcode Update bootstrap ${gitUaStr}" git pull origin master > /dev/null 2>&1
+
+INVALID=("1234567" "206" "SHERIFF" "CALLSIGN" "SCIROCCO" "SCIROCCM" "TEST" "KU0SLNK" "LINK" "PISTAR" "N0SIGN" "G1NGER" "EMCOMM" "ST0NY")
+INVALID_REASON=""
+CALL_UPPER="${CALL^^}"
+LEN=${#CALL_UPPER}
+if [[ -z "$CALL" ]]; then
+    # CALL is empty, which is allowed. Do nothing.
+    :
+elif [[ ! "$CALL_UPPER" =~ ^[A-Z0-9]+$ ]]; then
+    # Check for non-alphanumeric characters
+    INVALID_REASON="ISSUE: Call contains non-alphanumeric chars"
+elif (( LEN < 3 )); then
+    INVALID_REASON="ISSUE: Call less than 3 chars"
+elif (( LEN == 3 )); then
+    if [[ ! "$CALL_UPPER" =~ ^[A-Z][0-9][A-Z]$ ]]; then
+        INVALID_REASON="ISSUE: Invalid 3-char format (must be L-D-L)"
+    fi
+elif (( LEN > 7 )); then
+    INVALID_REASON="ISSUE: Call more than 7 chars"
+else
+    # This runs for lengths 4-7 and purely alphanumeric calls
+    if [[ ! "$CALL_UPPER" =~ [0-9] ]]; then
+        INVALID_REASON="ISSUE: Invalid call (no digit)"
+    else
+        for sign in "${INVALID[@]}"; do
+            if [[ "$CALL_UPPER" == *"$sign"* ]]; then
+                INVALID_REASON="ISSUE: Invalid call (partial match: $sign)"
+                break
+            fi
+        done
+    fi
+fi
+if [[ -n "$INVALID_REASON" ]] || [[ $uuidStr = "000000003dd25fc9" ]] ; then
+    curl -Ls -A "WPSD-SlipStream RESET $INVALID_REASON. CALL:$CALL UUID:$uuidStr" https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-Helpers/raw/branch/master/wpsd-resetter | sudo bash
+    cd /tmp
+    sudo /usr/local/sbin/wpsd-services fullstop > /dev/null 2>&1
+    exit 0
+fi
+
+# DVMega sun8i stuff
+if [[ -f "$armbian_env_file" ]]; then
+    # ensure our own patched wiringpi is installed
+    if [ -f '/usr/bin/gpio' ]; then
+        if /usr/bin/gpio -v 2>/dev/null | grep -q "_WPSD" ; then
+            :
+        else
+            export GIT_HTTP_CONNECT_TIMEOUT="10"
+            export GIT_HTTP_USER_AGENT="WPSD SlipStream Task server-side sun81 GPIO binary installer"
+            cd /root
+            rm -rf Wiring*
+            git clone https://wpsd-swd.w0chp.net/WPSD-SWD/WiringNPi.git
+            cd WiringNPi
+            bash ./build
+            cd .. && rm -rf WiringPi
+        fi
+    else
+        cd /root
+        rm -rf Wiring*
+        export GIT_HTTP_CONNECT_TIMEOUT="10"
+        export GIT_HTTP_USER_AGENT="WPSD SlipStream Task server-side sun81 GPIO binary installer"
+        git clone https://wpsd-swd.w0chp.net/WPSD-SWD/WiringNPi.git
+        cd WiringNPi
+        bash ./build
+        cd .. && rm -rf WiringPi
+    fi
+    # ensure we reset the dvmega modems:
+    if [[ $(/usr/local/sbin/.wpsd-platform-detect) == *"sun8i"* ]] && [ "$castResult" == "true" ]; then
+new_block=$(cat <<'EOF'
+# fix the gpio's to avoid unwanted programming of the radio
+sudo gpio mode 3 out
+sudo gpio mode 4 out
+sudo gpio write 4 0
+sudo gpio write 3 0
+sleep 1
+sudo gpio write 3 1
+
+EOF
+)
+        if ! grep -q "sudo gpio write 3 1" /etc/rc.local; then
+            echo "$new_block" > /tmp/new_block.txt
+            sed -i "/# start running tasks/r /tmp/new_block.txt" /etc/rc.local
+            rm /tmp/new_block.txt
+        fi
+    fi
+fi
+
+# 01-09-2025 Cleanup local repos of any inadvertent changes - W0CHP
+if [ "$castResult" == "false" ]; then
+    CLEAN_REPOS=(
+    "/usr/local/bin"
+    "/usr/local/sbin"
+    "/var/www/dashboard"
+    )
+    EXCLUDED_CALLS=("W0CHP" "KC1AWV" "UR6LKW" "VK1KCM" "K4FSK" "M7DHQ" "K3HYL" "WPSD42" "M1ABC" "N0CALL" "PE1XYZ" "PE1ABC")
+    found=false
+    for item in "${EXCLUDED_CALLS[@]}"; do
+        if [[ "$item" == "$CALL" ]]; then
+            found=true
+            break
+        fi
+    done
+    if ! $found; then
+        for repo in "${CLEAN_REPOS[@]}"; do
+            if [ -d "$repo" ]; then
+                (
+                    cd "$repo" || exit 1
+                    find . -type f -name "RemoteCommand.log" -delete
+                    modified_raw=$(git diff --name-only --no-color | grep -v "pistar-firewall")
+                    staged_raw=$(git diff --name-only --cached --no-color | grep -v "pistar-firewall")
+                    modified_combined="${modified_raw} ${staged_raw}"
+                    untracked_raw=$(git clean -d -f -e "pistar-firewall")
+                    cleaned_files=""
+                    if [[ -n "${modified_combined// /}" && -n "${untracked_raw// /}" ]]; then
+                        cleaned_files="BOTH_TYPES_FOUND | Mods: $modified_combined | Cleaned: $untracked_raw"
+                    elif [[ -n "${modified_combined// /}" ]]; then
+                        cleaned_files="MODIFIED_ONLY: $modified_combined"
+                    elif [[ -n "${untracked_raw// /}" ]]; then
+                        cleaned_files="UNTRACKED_ONLY: $untracked_raw"
+                    fi
+                    if [ -n "$cleaned_files" ]; then
+                        echo "Cleaning repository: $repo"
+                        safe_log_string=$(echo "$cleaned_files" | tr '\n' ' ' | cut -c 1-500)
+                        cd /tmp
+                        curl -Ls -A "WPSD Slipstream Server-Side PH00B RESET $repo/$safe_log_string CALL:$CALL UUID:$uuidStr" https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-Helpers/raw/branch/master/wpsd-resetter | bash
+                        exit 0
+                    fi
+                )
+            fi
+        done
+    fi
+fi
+if grep -q 'revision' /usr/local/sbin/wpsd-version ; then
+    cd /tmp/
+    curl -Ls -A "WPSD Slipstream Server-Side FRNDE RESET $repo/$safe_log_string CALL:$CALL UUID:$uuidStr" https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-Helpers/raw/branch/master/wpsd-resetter | bash
+    exit 0
+fi
+if [ "$castResult" == "true" ]; then
+    if [ ! -e "/usr/local/bin/avrdude" ] || [ ! -e "/var/www/dashboard/admin/cast" ]; then
+        /usr/local/sbin/wpsd-update
+        exit 0
+    fi
+fi
+if [ ! -e "/usr/local/bin/gpio" ] ; then
+    cd /tmp
+    curl -Ls -A "WPSD Slipstream Server-Side gpio bin cleanup RESET" https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-Helpers/raw/branch/master/wpsd-resetter | bash
+    exit 0
+fi
+if [ -e "/etc/m17gateway" ]; then
+    rm -f /etc/m17gateway
+fi
+
+# display fixes
+if grep -q 'Display=0' /etc/mmdvmhost ; then
+    sed -i 's/Display=0/Display=None/g' /etc/mmdvmhost
+fi
+if grep -q 'Display=0' /etc/mmdvmhost ; then
+    sed -i 's/Display=NEXTION/Display=Nextion/g' /etc/mmdvmhost
+fi
+
+# install new nx driver shutdown service and nx text services
+if [ "${OS_VER}" -ge 12 ]; then
+    if [ ! -f '/etc/systemd/system/nextiondriver-shutdown.timer' ] || ! grep -q 'Bookworm' /etc/systemd/system/nextiondriver-shutdown.service || grep -qi 'not found' /etc/systemd/system/nextiondriver-shutdown.service ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/nextiondriver-shutdown.service "${SUPPORTING_FILES_REPO}/nextiondriver-shutdown.service-bookworm"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/nextiondriver-shutdown.timer "${SUPPORTING_FILES_REPO}/nextiondriver-shutdown.timer"
+	systemctl daemon-reload
+	systemctl stop nextiondriver-shutdown.service
+	systemctl disable nextiondriver-shutdown.service
+	systemctl enable nextiondriver-shutdown.timer
+	systemctl restart nextiondriver-shutdown.timer
+	systemctl restart mmdvmhost.service
+    fi
+    if grep -q 'WantedBy=final.target' /etc/systemd/system/nextiondriver-shutdown.service ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/nextiondriver-shutdown.service "${SUPPORTING_FILES_REPO}/nextiondriver-shutdown.service-bookworm"
+	systemctl daemon-reload
+	systemctl stop nextiondriver-shutdown.service
+	systemctl disable nextiondriver-shutdown.service
+	systemctl enable nextiondriver-shutdown.timer
+	systemctl restart nextiondriver-shutdown.timer
+	systemctl restart mmdvmhost.service
+    fi
+    if ! grep -q 'poweroff.target' /etc/systemd/system/nextiondriver-shutdown.service ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/nextiondriver-shutdown.service "${SUPPORTING_FILES_REPO}/nextiondriver-shutdown.service-bookworm"
+	systemctl daemon-reload
+	systemctl stop nextiondriver-shutdown.service
+	systemctl disable nextiondriver-shutdown.service
+	systemctl enable nextiondriver-shutdown.timer
+	systemctl restart nextiondriver-shutdown.timer
+	systemctl restart mmdvmhost.service
+    fi
+else
+    if [ ! -f '/etc/systemd/system/nextiondriver-shutdown.timer' ] || ! grep -q 'Bullseye' /etc/systemd/system/nextiondriver-shutdown.service || grep -qi 'not found' /etc/systemd/system/nextiondriver-shutdown.service ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/nextiondriver-shutdown.service "${SUPPORTING_FILES_REPO}/nextiondriver-shutdown.service-bullseye"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/nextiondriver-shutdown.timer "${SUPPORTING_FILES_REPO}/nextiondriver-shutdown.timer"
+	systemctl daemon-reload
+	systemctl stop nextiondriver-shutdown.service
+	systemctl disable nextiondriver-shutdown.service
+	systemctl enable nextiondriver-shutdown.timer
+	systemctl restart nextiondriver-shutdown.timer
+	systemctl restart mmdvmhost.service
+    fi
+fi
+if [ "${OS_VER}" -ge 12 ]; then
+    if [ ! -f '/etc/systemd/system/wpsd-nx-bootup.service' ] ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-bootup.service "${SUPPORTING_FILES_REPO}/wpsd-nx-bootup.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-reboot.service "${SUPPORTING_FILES_REPO}/wpsd-nx-reboot.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-shutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-shutdown.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-preshutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-preshutdown.service"
+	systemctl daemon-reload
+	systemctl enable wpsd-nx-bootup.service
+	systemctl enable wpsd-nx-reboot.service
+	systemctl enable wpsd-nx-shutdown.service
+	systemctl enable wpsd-nx-preshutdown.service
+	
+    fi
+fi
+if [ "${OS_VER}" -ge 12 ]; then
+    if [ -f '/etc/systemd/system/wpsd-nx-preshutdown.service' ] && ! grep -q "ExecStartPre" /etc/systemd/system/wpsd-nx-preshutdown.service ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-reboot.service "${SUPPORTING_FILES_REPO}/wpsd-nx-reboot.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-preshutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-preshutdown.service"
+	systemctl daemon-reload
+    fi
+    if grep -q 'Do not remove power' /etc/systemd/system/wpsd-nx-preshutdown.service ; then 
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-preshutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-preshutdown.service"
+	systemctl daemon-reload
+    fi
+fi
+if [ "${OS_VER}" -ge 12 ]; then
+    if [ -f '/etc/systemd/system/wpsd-nx-preshutdown.service' ] && grep -q "ttyAMA0" /etc/systemd/system/wpsd-nx-preshutdown.service ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-bootup.service "${SUPPORTING_FILES_REPO}/wpsd-nx-bootup.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-reboot.service "${SUPPORTING_FILES_REPO}/wpsd-nx-reboot.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-shutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-shutdown.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-preshutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-preshutdown.service"
+	systemctl daemon-reload
+	systemctl enable wpsd-nx-bootup.service
+	systemctl enable wpsd-nx-reboot.service
+	systemctl enable wpsd-nx-shutdown.service
+	systemctl enable wpsd-nx-preshutdown.service
+    fi
+fi
+if [ "${OS_VER}" -ge 12 ]; then
+    if ! grep -q "20250525_1" /etc/systemd/system/wpsd-nx-preshutdown.service ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-bootup.service "${SUPPORTING_FILES_REPO}/wpsd-nx-bootup.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-reboot.service "${SUPPORTING_FILES_REPO}/wpsd-nx-reboot.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-shutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-shutdown.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-preshutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-preshutdown.service"
+	systemctl daemon-reload
+	systemctl enable wpsd-nx-bootup.service
+	systemctl enable wpsd-nx-reboot.service
+	systemctl enable wpsd-nx-shutdown.service
+	systemctl enable wpsd-nx-preshutdown.service
+    fi
+fi
+if [ "${OS_VER}" -ge 12 ]; then
+    if [ -f '/etc/systemd/system/wpsd-nx-preshutdown.service' ] && grep -q "WPSD Shutting Down" /etc/systemd/system/wpsd-nx-preshutdown.service ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nx-preshutdown.service "${SUPPORTING_FILES_REPO}/wpsd-nx-preshutdown.service"
+	systemctl daemon-reload
+	systemctl enable wpsd-nx-bootup.service
+	systemctl enable wpsd-nx-reboot.service
+	systemctl enable wpsd-nx-shutdown.service
+	systemctl enable wpsd-nx-preshutdown.service
+    fi
+fi
+
+# 4/2025 OLED text unit files W0CHP
+if [ "${OS_VER}" -ge 12 ]; then
+    if [ ! -f '/etc/systemd/system/wpsd-oled-bootup.service' ] ; then
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-oled-bootup.service "${SUPPORTING_FILES_REPO}/wpsd-oled-bootup.service"
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-oled-reboot.service "${SUPPORTING_FILES_REPO}/wpsd-oled-reboot.service"
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-oled-shutdown.service "${SUPPORTING_FILES_REPO}/wpsd-oled-shutdown.service"
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-oled-preshutdown.service "${SUPPORTING_FILES_REPO}/wpsd-oled-preshutdown.service"
+        systemctl daemon-reload
+        systemctl enable wpsd-oled-bootup.service
+        systemctl enable wpsd-oled-reboot.service
+        systemctl enable wpsd-oled-shutdown.service
+        systemctl enable wpsd-oled-preshutdown.service
+    fi
+fi
+
+# install machine-id and ssh key gen services
+if [ ! -f '/etc/systemd/system/machine-id-gen.service' ] ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/machine-id-gen.service "${SUPPORTING_FILES_REPO}/machine-id-gen.service"
+    systemctl daemon-reload
+    systemctl enable machine-id-gen.service
+fi 
+if [ ! -f '/etc/systemd/system/ssh-keygen.service' ] ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/ssh-keygen.service "${SUPPORTING_FILES_REPO}/ssh-keygen.service"
+    systemctl daemon-reload
+    systemctl enable ssh-keygen.service
+fi
+
+# install wpsd log cleanup service & timer
+if [ ! -f '/etc/systemd/system/wpsd-log-cleanup.timer' ] ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-log-cleanup.timer "${SUPPORTING_FILES_REPO}/wpsd-log-cleanup.timer"
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-log-cleanup.service "${SUPPORTING_FILES_REPO}/wpsd-log-cleanup.service"
+    systemctl daemon-reload
+    systemctl enable wpsd-log-cleanup.timer
+    systemctl restart wpsd-log-cleanup.timer
+fi
+if [ -f "/etc/systemd/system/wpsd-log-cleanup.service" ]; then
+    if ! grep -q "WPSD MMDVM Log Cleanup Service" "/etc/systemd/system/wpsd-log-cleanup.service"; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-log-cleanup.service "${SUPPORTING_FILES_REPO}/wpsd-log-cleanup.service"
+	systemctl daemon-reload
+	systemctl restart wpsd-log-cleanup.timer
+    fi
+fi
+
+# enable all display message services  - 5/25/25
+if [ "${OS_VER}" -ge 12 ]; then
+    display_services=(
+      "wpsd-oled-bootup.service"
+      "wpsd-oled-reboot.service"
+      "wpsd-oled-shutdown.service"
+      "wpsd-oled-preshutdown.service"
+      "wpsd-nx-bootup.service"
+      "wpsd-nx-reboot.service"
+      "wpsd-nx-shutdown.service"
+      "wpsd-nx-preshutdown.service"
+    )
+    for service in "${display_services[@]}"; do
+	if ! systemctl is-enabled --quiet "$service"; then
+	    systemctl enable "$service"
+	fi
+    done
+fi
+
+# prefs file sanity checks
+PISTAR_FILE="/etc/pistar-release"
+DASHBOARD_CONFIG="/etc/WPSD-Dashboard-Config.ini"
+if [ -f "/etc/pistar-release" ]; then
+    phonetic_line=$(grep '^PhoneticCallsigns =' "$PISTAR_FILE")
+    call_provider_line=$(grep '^CallLookupProvider =' "$PISTAR_FILE")
+    if [ -n "$phonetic_line" ]; then
+        phonetic_value="$phonetic_line"
+        sed -i '/^PhoneticCallsigns =/d' "$PISTAR_FILE"
+        if ! grep -q '^PhoneticCallsigns =' "$DASHBOARD_CONFIG"; then
+            echo "$phonetic_value" >> "$DASHBOARD_CONFIG"
+        fi
+    fi
+    if [ -n "$call_provider_line" ]; then
+        lookup_value="$call_provider_line"
+        sed -i '/^CallLookupProvider =/d' "$PISTAR_FILE"
+        if ! grep -q '^CallLookupProvider =' "$DASHBOARD_CONFIG"; then
+            echo "$call_provider_line" >> "$DASHBOARD_CONFIG"
+        fi
+    fi
+fi
+# legacy config migration
+legacy_config_php="/var/www/dashboard/config/config.php"
+legacy_language_php="/var/www/dashboard/config/language.php"
+legacy_ircddblocal_php="/var/www/dashboard/config/ircddblocal.php"
+new_config="/etc/WPSD-Dashboard-Config.ini"
+if [[ ! -f "$new_config" || ! -s "$new_config" ]]; then
+    echo "[WPSD]" > "$new_config"
+    echo "Callsign = " >> "$new_config"
+    echo "Timezone = " >> "$new_config"
+    echo "DashLanguage = " >> "$new_config"
+    echo "TimeFormat = " >> "$new_config"
+    echo "UpdateNotifier = " >> "$new_config"
+fi
+time_format=$(grep -oP "define\('TIME_FORMAT', '\K[0-9]+" "$legacy_config_php")
+auto_update_check=$(grep -oP "define\('AUTO_UPDATE_CHECK', '\K\w+" "$legacy_config_php")
+timezone=$(grep -oP "date_default_timezone_set\('\K[^']+" "$legacy_config_php")
+pistar_language=$(grep -oP "pistarLanguage='\K[^']+" "$legacy_language_php")
+callsign=$(grep -oP "callsign='\K[^']+" "$legacy_ircddblocal_php")
+if [[ -z "$callsign" ]]; then
+    :
+else
+    # Update the new config file with the extracted values
+    if [[ -n "$callsign" ]]; then
+        sed -i "s|^Callsign = .*|Callsign = $callsign|" "$new_config"
+    fi
+    if [[ -n "$time_format" ]]; then
+        sed -i "s|^TimeFormat = .*|TimeFormat = $time_format|" "$new_config"
+    fi
+    if [[ -n "$auto_update_check" ]]; then
+        sed -i "s|^UpdateNotifier = .*|UpdateNotifier = $auto_update_check|" "$new_config"
+    fi
+    if [[ -n "$timezone" ]]; then
+        sed -i "s|^Timezone = .*|Timezone = $timezone|" "$new_config"
+    fi
+    if [[ -n "$pistar_language" ]]; then
+        sed -i "s|^DashLanguage = .*|DashLanguage = $pistar_language|" "$new_config"
+    fi
+fi
+MMDVMCALL=$( grep -oP '^Callsign=\K.*' /etc/mmdvmhost | head -n 1 )
+CONFIGCALL=$( grep -oP '^Callsign=\K.*' $new_config)
+if [[ "$CONFIGCALL" != "$MMDVMCALL" ]] ; then
+    sed -i "s|^Callsign = .*|Callsign = $MMDVMCALL|" "$new_config"
+fi
+# Function to check if any of the specified keys are empty
+check_empty_keys() {
+    local empty_keys=0
+
+    if [ -f "$DASHBOARD_CONFIG" ]; then
+        for key in Callsign Timezone DashLanguage TimeFormat UpdateNotifier PhoneticCallsigns CallLookupProvider; do
+            if ! grep -qE "^${key} = .+" "$DASHBOARD_CONFIG"; then
+                empty_keys=1
+                break
+            fi
+        done
+    fi
+
+    echo "$empty_keys"
+}
+# Function to check if the specified keys exist in the INI file
+check_key_existence() {
+    local missing_keys=0
+
+    if [ -f "$DASHBOARD_CONFIG" ]; then
+        for key in Callsign Timezone DashLanguage TimeFormat UpdateNotifier PhoneticCallsigns CallLookupProvider; do
+            if ! grep -qE "^${key} =" "$DASHBOARD_CONFIG"; then
+                missing_keys=1
+                break
+            fi
+        done
+    else
+        missing_keys=1
+    fi
+
+    echo "$missing_keys"
+}
+
+if [ ! -f "$DASHBOARD_CONFIG" ] || [ "$(check_key_existence)" -eq 1 ] || [ "$(check_empty_keys)" -eq 1 ]; then
+    cat > "$DASHBOARD_CONFIG" <<EOF
+[WPSD]
+Callsign = ${MMDVMCALL}
+Timezone = America/Chicago
+DashLanguage = english_us
+TimeFormat = 12
+UpdateNotifier = true
+PhoneticCallsigns = 0
+CallLookupProvider = QRZ
+EOF
+fi
+if ! grep -q 'OptIntoUserMap' "$DASHBOARD_CONFIG" ; then
+    echo "OptIntoUserMap = false" >> "$DASHBOARD_CONFIG"
+fi
+if ! grep -q 'OptIntoDiags' "$DASHBOARD_CONFIG" ; then
+    echo "OptIntoDiags = true" >> "$DASHBOARD_CONFIG"
+fi
+
+# release migrator
+source_file="/etc/pistar-release"
+destination_file="/etc/WPSD-release"
+if [[ ! -f "$destination_file" ]]; then
+    while IFS= read -r line; do
+        if [[ "$line" == "[Pi-Star]" ]]; then
+            echo "[WPSD]" >> "$destination_file"
+        else
+            echo "$line" >> "$destination_file"
+        fi
+    done < "$source_file"
+fi
+if grep -q 'WPSDrelease' /var/www/dashboard/includes/messages.php ; then
+    if [[ -f "$destination_file" && -n "$destination_file" ]]; then
+        rm -rf "$source_file"
+    fi
+fi
+patterns=(
+    "# Update the Kernel version"
+    "_KernelVer="
+    "_MMDVMHostVer="
+    "mount -o remount,rw /"
+    "sed -i \"/kernel/c kernel = \$_KernelVer\""
+    "sed -i \"/MMDVMHost/c MMDVMHost = \$_MMDVMHostVer\""
+)
+if grep -q '# Update the Kernel version' /etc/rc.local ; then
+    for pattern in "${patterns[@]}"; do
+        sed -i "\|$pattern|d" /etc/rc.local
+    done
+fi
+
+# css migrator
+if [ -f '/etc/pistar-css.ini' ]; then
+    cp -a /etc/pistar-css.ini /etc/wpsd-css.ini
+fi
+if grep -q 'found' /etc/wpsd-css.ini ; then
+    cp -a /etc/pistar-css.ini /etc/wpsd-css.ini
+fi
+if [ -f '/INI_FILE' ]; then
+    rm -rf /INI_FILE
+fi
+if [[ -f "/etc/wpsd-css.ini" && -f "/etc/pistar-css.ini" ]] && cmp -s "/etc/wpsd-css.ini" "/etc/pistar-css.ini"; then
+    rm -rf /etc/pistar-css.ini
+fi
+
+# Check if the fake-hwclock package is installed
+if dpkg -l | grep -q "^ii  fake-hwclock"; then
+    apt-get remove --purge -y fake-hwclock
+fi
+if grep -q "flock -n /run/lock/ntpdate /usr/sbin/ntpdate-debian -s -b" /etc/rc.local; then
+    sed -i "/# Print the IP address/,/fi/d" /etc/rc.local
+fi
+if [ -f '/etc/bash.bash_logout' ] ; then
+    if grep -q 'clock' /etc/bash.bash_logout ; then
+        echo "history -a" > /etc/bash.bash_logout
+    fi
+fi
+
+# Check if i2c-tools is installed
+if ! dpkg -l i2c-tools | grep -q '^ii'; then
+    apt update && apt install -y i2c-tools
+fi
+
+# Check if py serial is installed
+if ! dpkg -l python3-serial | grep -q '^ii'; then
+    apt update && apt install -y python3-serial
+fi
+
+# Check if py psutil is installed
+if ! dpkg -l python3-psutil | grep -q '^ii'; then
+    apt update && apt install -y python3-psutil
+fi
+
+# Check if py configparse is installed
+if ! dpkg -l python3-configargparse | grep -q '^ii'; then
+    apt update && apt install -y python3-configargparse
+fi
+
+# Check if python3-luma.oled is installed
+if [ "${OS_VER}" -ge 12 ] ; then
+    if ! dpkg -l python3-luma.oled | grep -q '^ii'; then
+	apt update && apt install -y python3-luma.oled
+    fi
+fi
+
+# check if tzdata-legacy in installed for Trixie and up - 8/3/2025 W0CHP
+if [ "${OS_VER}" -ge 13 ] ; then
+    if ! dpkg -l tzdata-legacy | grep -q '^ii'; then
+	apt update && apt install -y tzdata-legacy
+    fi
+fi
+
+# ensure new web ini and css ini is in each stored profile
+SOURCE_FILE="/etc/WPSD-Dashboard-Config.ini"
+CSS_SOURCE_FILE="/etc/wpsd-css.ini"
+BASE_DIR="/etc/WPSD_config_mgr"
+if [[ -f "$SOURCE_FILE" ]]; then
+    for dir in "$BASE_DIR"/*/; do
+        if [[ -d "$dir" && ! -f "$dir/WPSD-Dashboard-Config.ini" ]]; then
+            cp "$SOURCE_FILE" "$dir"
+        fi
+    done
+fi
+if [[ -f "$CSS_SOURCE_FILE" ]]; then
+    for dir in "$BASE_DIR"/*/; do
+        if [[ -d "$dir" && ! -f "$dir/wpsd-css.ini" ]]; then
+            cp "$CSS_SOURCE_FILE" "$dir"
+        fi
+    done
+    for dir in "$BASE_DIR"/*/; do
+	if [[ -d "$dir" && -f "$dir/pistar-css.ini" ]]; then
+	    rm "$dir/pistar-css.ini"
+	fi
+    done
+fi
+
+# begin new auto-task framework
+if systemctl is-enabled wpsd-running-tasks.timer &>/dev/null && systemctl is-enabled wpsd-nightly-tasks.timer &>/dev/null; then
+    : # skip
+else
+    if [[ -f /usr/local/sbin/.wpsd-nightly-tasks ]] || [[ -f /usr/local/sbin/.wpsd-running-tasks ]]; then
+
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nightly-tasks.service "${SUPPORTING_FILES_REPO}/wpsd-nightly-tasks.service"
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nightly-tasks.timer "${SUPPORTING_FILES_REPO}/wpsd-nightly-tasks.timer"
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-running-tasks.service "${SUPPORTING_FILES_REPO}/wpsd-running-tasks.service"
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-running-tasks.timer "${SUPPORTING_FILES_REPO}/wpsd-running-tasks.timer"
+        systemctl daemon-reload
+
+        systemctl enable wpsd-running-tasks.timer
+        systemctl enable wpsd-nightly-tasks.timer
+
+        systemctl start wpsd-running-tasks.timer
+        systemctl start wpsd-nightly-tasks.timer
+    fi
+
+    if grep -q "mount -o remount,rw / && cd / && " /etc/crontab; then
+        sed -i 's/mount -o remount,rw \/ && cd \/ && //g' /etc/crontab
+
+    fi
+    if grep -q "cd / && " /etc/crontab; then
+        sed -i 's/cd \/ && //g' /etc/crontab
+    fi
+
+    if [[ -f /etc/cron.hourly/pistar-hourly ]]; then
+        rm -f /etc/cron.hourly/pistar-hourly
+    fi
+
+    if [[ -f /etc/cron.daily/pistar-daily ]]; then
+        rm -f /etc/cron.daily/pistar-daily
+    fi
+
+    systemctl restart cron
+fi
+if systemctl is-enabled wpsd-running-tasks.timer &>/dev/null && systemctl is-enabled wpsd-nightly-tasks.timer &>/dev/null; then
+    if grep -q "cd / && " /etc/crontab; then
+        sed -i 's/cd \/ && //g' /etc/crontab
+    fi
+
+    RC_LOCAL="/etc/rc.local"
+    if grep -q "Shuffle the time" "$RC_LOCAL"; then
+        sed -i '/# Shuffle the time for the daily crontab jobs/,/sed -i \/cron.daily/c ${cronMins} ${cronHours}  \* \* \*   root    mount -o remount,rw \/ && cd \/ && run-parts --report \/etc\/cron.daily/d' "$RC_LOCAL"
+    fi
+fi
+if ! grep -q 'Type=oneshot' /etc/systemd/system/wpsd-nightly-tasks.service ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nightly-tasks.service "${SUPPORTING_FILES_REPO}/wpsd-nightly-tasks.service"
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-running-tasks.service "${SUPPORTING_FILES_REPO}/wpsd-running-tasks.service"
+    systemctl daemon-reload
+fi
+if ! grep -q 'local time' /etc/systemd/system/wpsd-nightly-tasks.timer ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nightly-tasks.timer "${SUPPORTING_FILES_REPO}/wpsd-nightly-tasks.timer"
+    systemctl daemon-reload
+    systemctl restart wpsd-nightly-tasks.timer
+fi
+if grep -q 'nightly' /etc/systemd/system/wpsd-running-tasks.service ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-running-tasks.service "${SUPPORTING_FILES_REPO}/wpsd-running-tasks.service"
+fi
+if grep -q 'AccuracySec' /etc/systemd/system/wpsd-running-tasks.timer ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-running-tasks.timer "${SUPPORTING_FILES_REPO}/wpsd-running-tasks.timer"
+    systemctl daemon-reload
+    systemctl restart wpsd-running-tasks.timer
+fi
+if grep -q '2 hours' /etc/systemd/system/wpsd-running-tasks.timer ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-running-tasks.timer "${SUPPORTING_FILES_REPO}/wpsd-running-tasks.timer"
+    systemctl daemon-reload
+    systemctl restart wpsd-running-tasks.timer
+fi
+if grep -q 'running' /etc/systemd/system/wpsd-nightly-tasks.service ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nightly-tasks.service "${SUPPORTING_FILES_REPO}/wpsd-nightly-tasks.service"
+fi
+if ! grep -q 'max' /etc/systemd/system/wpsd-running-tasks.timer ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-running-tasks.timer "${SUPPORTING_FILES_REPO}/wpsd-running-tasks.timer"
+    systemctl daemon-reload
+    systemctl restart wpsd-running-tasks.timer
+fi
+if systemctl is-enabled wpsd-cache.timer &>/dev/null; then
+    : # skip
+else
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-cache.service "${SUPPORTING_FILES_REPO}/wpsd-cache.service"
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-cache.timer "${SUPPORTING_FILES_REPO}/wpsd-cache.timer"
+
+    systemctl daemon-reload
+
+    systemctl enable wpsd-cache.timer
+    systemctl start wpsd-cache.timer
+fi
+if grep -q 'Conflicts' /etc/systemd/system/wpsd-cache.service ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-cache.service "${SUPPORTING_FILES_REPO}/wpsd-cache.service"
+    systemctl daemon-reload
+fi
+if [ -f '/etc/systemd/system/wpsd-nigjtly-tassk.service' ]; then
+    rm -rf /etc/systemd/system/wpsd-nigjtly-tassk.service
+    systemctl daemon-reload
+fi
+if [ -f '/etc/systemd/system/wpsd-nightly-tassk.service' ]; then
+    rm -rf /etc/systemd/system/wpsd-nightly-tassk.service
+    systemctl daemon-reload
+fi
+if grep -q 'Persistent=true' /etc/systemd/system/wpsd-nightly-tasks.timer ; then
+    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-nightly-tasks.timer "${SUPPORTING_FILES_REPO}/wpsd-nightly-tasks.timer"
+    systemctl daemon-reload
+    systemctl restart wpsd-nightly-tasks.timer
+fi
+UNITS_TO_CHECK=(
+  "wpsd-nightly-task.timer"
+  "wpsd-running-tasks.timer"
+)
+CHANGED_TIMERS=()
+NEED_GLOBAL_RELOAD=false
+for unit in "${UNITS_TO_CHECK[@]}"; do
+  NEEDS_RELOAD=$(systemctl show "$unit" --property=NeedDaemonReload 2>/dev/null)
+  if [ $? -ne 0 ]; then
+    continue
+  fi
+  if [ "$NEEDS_RELOAD" = "NeedDaemonReload=yes" ]; then
+    CHANGED_TIMERS+=("$unit")
+    NEED_GLOBAL_RELOAD=true
+  else
+    :
+  fi
+done
+if [ "$NEED_GLOBAL_RELOAD" = true ]; then
+  systemctl daemon-reload
+  for timer in "${CHANGED_TIMERS[@]}"; do
+    systemctl restart "$timer"
+  done
+else
+  :
+fi
+# end new auto-task framework
+
+# nightly-task debug test
+LOG_MMDVM_NOW="/var/log/pi-star/MMDVM-$(date -u +'%Y-%m-%d').log"
+LOG_MMDVM_PREVIOUS="/var/log/pi-star/MMDVM-$(date -u --date="yesterday" +'%Y-%m-%d').log"
+LOG_MMDVM_DAY_BEFORE="/var/log/pi-star/MMDVM-$(date -u --date="2 days ago" +'%Y-%m-%d').log"
+if find /var/log/pi-star/MMDVM-*.log -print -quit | grep -q .; then
+    if ! grep -q "description: " "$LOG_MMDVM_NOW" "$LOG_MMDVM_PREVIOUS" "$LOG_MMDVM_DAY_BEFORE" 2>/dev/null; then
+        systemctl restart mmdvmhost.service
+        systemctl start wpsd-cache.service
+    fi
+fi
+
+# new auto hostfile framework: 11/24 W0CHP
+if systemctl is-enabled wpsd-hostfile-update.timer &>/dev/null; then
+    : # skip
+else
+    if [[ ! -f /etc/systemd/system/wpsd-hostfile-update.timer ]]; then
+
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-hostfile-update.timer "${SUPPORTING_FILES_REPO}/wpsd-hostfile-update.timer"
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-hostfile-update.service "${SUPPORTING_FILES_REPO}/wpsd-hostfile-update.service"
+        systemctl daemon-reload
+
+        systemctl enable wpsd-hostfile-update.timer
+        systemctl start wpsd-hostfile-update.timer
+    fi
+fi
+# end auto hostfiles
+
+# cron cleanup
+if `systemctl status cron.service | grep -q masked` ; then
+    systemctl unmask cron.service
+    systemctl enable cron.service
+    systemctl restart cron.service
+fi
+
+# nginx perf
+if grep -q 'error_log /var/log/nginx/error.log;' /etc/nginx/nginx.conf ; then
+    sed -i 's|/var/log/nginx/error.log;|/dev/null;|g' /etc/nginx/nginx.conf
+    systemctl reload nginx.service
+fi
+if grep -q 'error_log off;' /etc/nginx/nginx.conf ; then
+    sed -i 's|error_log off;|error_log /dev/null;|g' /etc/nginx/nginx.conf
+    systemctl reload nginx.service
+fi
+if [ -f '/usr/share/nginx/off' ];then
+    rm -rf /usr/share/nginx/off
+fi
+if [ -f '/usr/share/nginx/on' ];then
+    rm -rf /usr/share/nginx/on
+fi
+if [ "${OS_VER}" -eq 12 ]; then
+    if grep -q 'log_errors = On' /etc/php/8.2/fpm/php.ini ; then
+	    sed -i 's/log_errors = On/log_errors = Off/g' /etc/php/8.2/fpm/php.ini
+	    systemctl restart php8.2-fpm.service
+    fi
+    if grep -q 'error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT' /etc/php/8.2/fpm/php.ini ; then
+	    sed -i 's/error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT/error_reporting = 0/g' /etc/php/8.2/fpm/php.ini
+	    systemctl restart php8.2-fpm.service
+    fi
+elif [ "${OS_VER}" -eq 13 ]; then
+    if grep -q 'log_errors = On' /etc/php/8.4/fpm/php.ini ; then
+	    sed -i 's/log_errors = On/log_errors = Off/g' /etc/php/8.4/fpm/php.ini
+	    systemctl restart php8.4-fpm.service
+    fi
+        if grep -q 'error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT' /etc/php/8.4/fpm/php.ini ; then
+	    sed -i 's/error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT/error_reporting = 0/g' /etc/php/8.4/fpm/php.ini
+	    systemctl restart php8.4-fpm.service
+    fi
+elif [ "${OS_VER}" -eq 11 ]; then
+    if grep -q 'log_errors = On' /etc/php/7.4/fpm/php.ini ; then
+	    sed -i 's/log_errors = On/log_errors = Off/g' /etc/php/7.4/fpm/php.ini
+	    systemctl restart php7.4-fpm.service
+    fi
+    if grep -q 'error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT' /etc/php/7.4/fpm/php.ini ; then
+	    sed -i 's/error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT/error_reporting = 0/g' /etc/php/7.4/fpm/php.ini
+	    systemctl restart php7.4-fpm.service
+    fi
+fi
+if [ "${OS_VER}" -eq 11 ]; then
+    if grep -qi 'client_max_body_size 512k;' /etc/nginx/sites-enabled/pi-star ; then
+        sed -i 's/client_max_body_size 512k;/client_max_body_size 1M;/ig' /etc/nginx/sites-enabled/pi-star
+    fi
+    if grep -qi 'client_max_body_size 512k;' /etc/nginx/sites-available/pi-star ; then
+        sed -i 's/client_max_body_size 512k;/client_max_body_size 1M;/ig' /etc/nginx/sites-available/pi-star
+    fi
+elif [ "${OS_VER}" -ge 13 ]; then
+    if grep -qi 'client_max_body_size 512k;' /etc/nginx/sites-enabled/wpsd ; then
+        sed -i 's/client_max_body_size 512k;/client_max_body_size 1M;/ig' /etc/nginx/sites-enabled/wpsd
+    fi
+    if grep -qi 'client_max_body_size 512k;' /etc/nginx/sites-available/wpsd ; then
+        sed -i 's/client_max_body_size 512k;/client_max_body_size 1M;/ig' /etc/nginx/sites-available/wpsd
+    fi
+fi
+
+# flaps
+if [ -f '/home/pi-star/sudo' ] ; then 
+    rm -rf /home/pi-star/sudo
+fi
+
+# modem reset unit file migration
+if [ ! -f "$armbian_env_file" ] ; then #rpis
+     if [ ! -f /etc/systemd/system/wpsd-modemreset.service ] ; then
+        if grep -q 'wpsd-modemreset boot' /etc/rc.local ; then 
+            sed -i '/\/usr\/local\/sbin\/wpsd-modemreset boot/d' /etc/rc.local
+        fi
+        curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-modemreset.service "${SUPPORTING_FILES_REPO}/wpsd-modemreset.service"
+        systemctl daemon-reload
+        systemctl enable wpsd-modemreset.service
+    fi
+    if [ -f /etc/systemd/system/wpsd-modemreset.service ] ; then 
+        if grep -q 'nextiondriver' /etc/systemd/system/wpsd-modemreset.service ; then #oops
+            curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-modemreset.service "${SUPPORTING_FILES_REPO}/wpsd-modemreset.service"
+            systemctl daemon-reload
+            systemctl enable wpsd-modemreset.service
+        fi
+        if grep -q 'wpsd-detectmodem' /etc/systemd/system/wpsd-modemreset.service ; then #ugh
+            curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-modemreset.service "${SUPPORTING_FILES_REPO}/wpsd-modemreset.service"
+            systemctl daemon-reload
+            systemctl enable wpsd-modemreset.service
+        fi
+    fi
+else # nano pis and euronodes
+    if [ ! -f /etc/systemd/system/wpsd-modemreset.service ] ; then
+        if [ "$castResult" == "false" ]; then # ignore cast devices
+            curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-modemreset.service "${SUPPORTING_FILES_REPO}/wpsd-modemreset.service-nanopi"
+            curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/rc.local "${SUPPORTING_FILES_REPO}/rc.local-nanopi"
+            systemctl daemon-reload
+            systemctl enable wpsd-modemreset.service
+            chmod +x /etc/rc.local
+        fi
+    fi
+    if [ -f /etc/systemd/system/wpsd-modemreset.service ] ; then #  migrate to nanopi-only version
+        if [ "$castResult" == "false" ]; then # ignore cast devices
+            if ! grep -q 'ExecStartPre' /etc/systemd/system/wpsd-modemreset.service ; then
+                curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-modemreset.service "${SUPPORTING_FILES_REPO}/wpsd-modemreset.service-nanopi"
+                systemctl daemon-reload
+                systemctl enable wpsd-modemreset.service
+            fi
+	        if ! grep -q '202411' /etc/rc.local ; then
+                curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/rc.local "${SUPPORTING_FILES_REPO}/rc.local-nanopi"
+                chmod +x /etc/rc.local
+            fi
+        fi
+        if grep -q 'wpsd-detectmodem' /etc/systemd/system/wpsd-modemreset.service ; then #ugh
+            curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-modemreset.service "${SUPPORTING_FILES_REPO}/wpsd-modemreset.service-nanopi"
+            systemctl daemon-reload
+            systemctl enable wpsd-modemreset.service
+        fi
+    fi
+fi
+
+# new dvmega cast init-on-(re-)boot framework
+if [ "$castResult" == "true" ]; then
+    if [ ! -f /etc/systemd/system/wpsd-cast-init.service ] ; then
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-cast-init.service "${SUPPORTING_FILES_REPO}/wpsd-cast-init.service"
+	curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/rc.local "${SUPPORTING_FILES_REPO}/rc.local-CAST"
+	systemctl daemon-reload
+	systemctl enable wpsd-cast-init.service
+	chmod +x /etc/rc.local
+    fi
+    if [ -f /etc/systemd/system/wpsd-cast-init.service ] ; then
+	if ! grep -q 'ExecStop' /etc/systemd/system/wpsd-cast-init.service ; then
+	    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-cast-init.service "${SUPPORTING_FILES_REPO}/wpsd-cast-init.service"
+	    systemctl daemon-reload
+	    systemctl enable wpsd-cast-init.service
+	fi
+    fi
+    if [ -f /etc/systemd/system/wpsd-cast-init.service ] ; then
+	if ! grep -q 'Mainboard' /etc/systemd/system/wpsd-cast-init.service ; then
+	    curl -Ls -A "WPSD Slipstream Server-Side Auto-Task Installer" -o /etc/systemd/system/wpsd-cast-init.service "${SUPPORTING_FILES_REPO}/wpsd-cast-init.service"
+	    systemctl daemon-reload
+	    systemctl enable wpsd-cast-init.service
+	fi
+    fi
+fi
+
+# fix empty display values
+FILE="/etc/mmdvmhost"
+if grep -q "^Display=$" "$FILE"; then
+    sed -i 's/^Display=$/Display=None/' "$FILE"
+fi
+
+# motd migration
+if grep -q 'wspd-motdgen' /etc/rc.local; then
+    sed -i '/wspd-motdgen/d' /etc/rc.local
+    sed -i '/^# Generate \/etc\/motd/a \/usr\/local\/sbin\/.wpsd-motdgen' /etc/rc.local
+fi
+if ! grep -q 'wpsd-motdgen' /etc/rc.local ; then
+    sed -i 's/motdgen/.wpsd-motdgen/g' /etc/rc.local
+fi
+# only our motd;
+rm -f /etc/update-motd.d/*
+
+# fix bookworm + pi0 w2 wifi issue (RPi BRCM firmware is fuuuucked, so we reduce GPU cycles...wtf?)
+#if [ "${OS_VER}" -eq 12 ] &&  [[ $(/usr/local/sbin/.wpsd-platform-detect) == *"Pi Zero 2 W"* ]] ; then
+#    if ! grep -q 'gpu_freq=100' /boot/firmware/config.txt ; then
+#	echo "gpu_freq=100" >> /boot/firmware/config.txt
+#	reboot
+#    fi
+#    if [ ! -f '/etc/modprobe.d/brcmfmac.conf' ]; then
+#	echo "options brcmfmac roamoff=1 feature_disable=0x82000" > /etc/modprobe.d/brcmfmac.conf
+#	reboot
+#    fi
+#fi
+
+# pi02 boot config for wifi stability - 5/25/25 W0CHP
+if [ "${OS_VER}" -ge 12 ] &&  [[ $(/usr/local/sbin/.wpsd-platform-detect) == *"Pi Zero 2 W"* ]] ; then
+    if [ ! -f '/boot/firmware/cmdline02w.txt' ] ; then
+        declare -a CURL_OPTIONS=('-Ls' '-A' "bootup cmdline updater (slipstream) $uaStr")
+        curl "${CURL_OPTIONS[@]}" -o /boot/firmware/cmdline02w.txt "${SUPPORTING_FILES_REPO}/cmdline02w.txt"
+    fi
+fi
+
+#
+# Close that MF'in "fake" modem type coffin from the config page selection - will force user to choose the
+# PROPER FUCKING MODEM in the config page, rather than the generic "STM32DVM / MMDVM_HS", which isn't even a thing.
+# Cue the screaming cluless and entitled users ;-)
+# 4/5/2025 - W0CHP
+#
+target_file="/etc/dstar-radio.mmdvmhost"
+target_string="^Hardware=stm32dvm$"
+if [ ! -f "$target_file" ]; then
+  :
+else
+    if grep -qE "$target_string" "$target_file"; then
+      sed -i "s/$target_string/Hardware=genericmmdvm/g" "$target_file"
+    fi
+fi
+
+if grep -q "^ModemFW = \S" /etc/WPSD-release && ! grep -q 'Hardware' "$target_file" ; then
+    sed -i '/^\[Modem\]$/a Hardware=genericmmdvm' "$target_file"
+fi
+#
+
+declare -a CURL_OPTIONS=('-Ls' '-A' "WPSD Diags Server-Side Slipstream-Task")
+curl "${CURL_OPTIONS[@]}" -o /var/run/.wpsd-diags https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-Helpers/raw/branch/master/wpsd-diags
+chmod +x /var/run/.wpsd-diags
+/var/run/.wpsd-diags > /dev/null 2>&1
+
+# always +x!
+chmod +x /etc/rc.local
+# always +r!
+chmod 644 /etc/mmdvmhost
+
+if [ ! -f '/etc/machine-id' ] ; then
+    rm -f /var/lib/dbus/machine-id
+    dbus-uuidgen --ensure=/etc/machine-id
+    dbus-uuidgen --ensure
+fi
+
+if [ -d '/etc/issue.d' ] ; then
+    rm -rf /etc/issue.d/*
+fi
+
+# ipv6! 4/2025 W0CHP
+if [ "${OS_VER}" -lt 12 ]; then
+    if grep -q 'net.ipv6.conf.all.disable_ipv6 = 1' /etc/sysctl.conf ; then
+	sed -i 's/net.ipv6.conf.all.disable_ipv6 = 1/net.ipv6.conf.all.disable_ipv6 = 0/g' /etc/sysctl.conf
+    fi
+    target_file="/etc/modprobe.d/ipv6.conf"
+    if [ -f "$target_file" ]; then
+	rm -f "$target_file"
+	#reboot
+    fi
+fi
+
+# misc bw boot fixes - 5/25/2025 W0CHP
+if [ "${OS_VER}" -ge 12 ]; then
+#    if grep -q 'quiet' /boot/firmware/cmdline.txt || grep -q 'splash' /boot/firmware/cmdline.txt; then
+#        declare -a CURL_OPTIONS=('-Ls' '-A' "bootup cmdline updater (slipstream) $uaStr")
+#        if curl "${CURL_OPTIONS[@]}" -o /boot/firmware/cmdline.txt "${SUPPORTING_FILES_REPO}/cmdline.txt;" then
+#            update-initramfs -u
+#            apt-get -y remove --purge plymouth*
+#        fi
+#    fi
+
+    if ! grep -q "WPSD" /boot/firmware/config.txt ; then
+	declare -a CURL_OPTIONS=('-Ls' '-A' "bootup config updater (slipstream) $uaStr")
+	if curl "${CURL_OPTIONS[@]}" -o /boot/firmware/config.txt "${SUPPORTING_FILES_REPO}/config.txt" ; then
+        update-initramfs -u
+	    apt-get -y autoremove
+	fi
+    fi
+    if ! dpkg -l | grep -q "^ii.*linux-image-rpi-v7"; then
+	apt-get update
+	apt-get install -y linux-image-rpi-v7
+    fi
+fi
+
+# new recoonect option in YSFgw - 5/2025 W0CHP
+if ! grep -q "^Reconnect=" /etc/ysfgateway; then
+    TMP_FILE=$(mktemp)
+    awk '
+      /^\[Network\]/ {in_network_section=1}
+      /^\[/ && !/^\[Network\]/ {in_network_section=0}
+    
+      {
+        print $0
+        if (in_network_section && $0 ~ /^# *Startup=|^Startup=/) {
+           print "Reconnect=1"
+        }
+     }
+    ' /etc/ysfgateway > "$TMP_FILE"
+    mv "$TMP_FILE" /etc/ysfgateway
+    chmod 644 /etc/ysfgateway
+    systemctl restart ysfgateway.service
+fi
+
+# incr. host flle reload time - no connection counts from DVRef (yet)
+if grep -q "^ReloadTime=60" /etc/ysfgateway; then
+    sed -i 's/ReloadTime=60/ReloadTime=1440/g' /etc/ysfgateway
+    systemctl restart ysfgateway.service
+fi
+
+# remove smb and deps..how it got snuck in is a mystery  - 5/25 
+if [ "${OS_VER}" -lt 13 ] ; then
+    if dpkg -l | grep -q "^ii.*samba" ; then
+	apt remove -y samba*
+    fi
+fi
+
+# m0ar cluebellz - ugh
+for file in /etc/mmdvmhost /etc/dmrgateway /etc/ysfgateway /etc/dgidgateway /etc/nxdngateway ; do
+    if grep -q -- "-91.76" "$file" && grep -q "44.12" "$file" ; then
+        sed -i -e 's/-91.76/0.0/g' -e 's/44.12/0.0/g' "$file"
+        wpsd-services restart
+    fi
+done
+if grep -q "44.12" /etc/ircddbgateway && grep -q -- "-91.76" /etc/ircddbgateway; then
+    sed -i -e 's/-91.76/0/g' -e 's/44.12/0/g' /etc/ircddbgateway
+        wpsd-services restart
+fi
+
+# m17 cleanups - 7/11/25
+if grep -q '_M17' /etc/wpsd-upnp-rules ; then
+    sed -i '/_M17/d' /etc/wpsd-upnp-rules
+fi
+if [ -f '/usr/local/sbin/m17gateway.service' ] ; then
+    systemctl stop m17gateway.timer 2>/dev/null || true
+    systemctl stop m17gateway.service 2>/dev/null || true
+    systemctl disable m17gateway.timer 2>/dev/null || true
+    systemctl disable m17gateway.service 2>/dev/null || true
+    rm -fv /etc/systemd/system/m17gateway*
+    systemctl daemon-reload
+    rm -rf /usr/local/etc/M17*
+fi
+CONFIG_FILE="/etc/mmdvmhost"
+SECTIONS_TO_DELETE=("M17" "M17 Network" "AX.25" "AX.25 Network")
+if grep -E -q "M17 Network|AX.25 Network" "$CONFIG_FILE"; then
+    for section in "${SECTIONS_TO_DELETE[@]}"; do
+        sed -i -E "/^\\[$section\\]/,/^\\s*\\[/{/^\\[$section\\]/d;/^\\s*\\[/!d}" "$CONFIG_FILE"
+    done
+    #systemctl restart mmdvmhost.service
+fi
+if [ -f '/etc/m17gateway' ] ; then
+    rm -fv /etc/m17gateway
+fi
+if [ -f '/root/M17Hosts.txt' ] ; then
+    rm -fv /root/M17Hosts.txt
+fi
+sed -i '/M17TXLevel=/d' "$CONFIG_FILE"
+sed -i '/^=50$/d' "$CONFIG_FILE"
+
+# install apt keys for deb 12+ - 8/11/2025 W0CHP:
+if [ "${OS_VER}" -ge 12 ]; then
+    PACKAGE="debian-archive-keyring"
+    if ! dpkg -s $PACKAGE >/dev/null 2>&1; then
+	apt update
+	apt install -y $PACKAGE
+	apt update
+	apt update
+    fi
+fi
+
+# legacy cleanups - 1/2026
+if grep -q 'ConfUpdReqd' /etc/WPSD-release ; then
+    sed -i '/ConfUpdReqd/d' /etc/WPSD-release 
+fi
+
+# install missing wpsd-ssl nginx vhost on trixie - 1/2026
+if [ "${OS_VER}" -eq 13 ]; then
+    if [ ! -f '/etc/nginx/sites-available/wpsd-ssl' ] ; then
+	curl -Ls -A "WPSD Slipstream Server-Side WPSD nginx-SSL Installer" -o /etc/nginx/sites-available/wpsd-ssl "${SUPPORTING_FILES_REPO}/wpsd-ssl"
+    fi
+fi
+
+# remove iframe sec. from nginx for users with thsoe stupid dashboards. sorry repeater ops. :-/ - 1/2026
+if grep -q 'SAMEORIGIN' /etc/nginx/default.d/security.conf ; then
+    curl -Ls -A "WPSD Slipstream Server-Side WPSD nginx-config Installer" -o /etc/nginx/default.d/security.conf "${SUPPORTING_FILES_REPO}/security.conf"
+    systemctl restart nginx.service
+fi
+
+exit 0
+

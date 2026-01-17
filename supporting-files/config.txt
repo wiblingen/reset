@@ -1,0 +1,63 @@
+# WPSD
+
+# Automatically load overlays for detected cameras
+camera_auto_detect=0
+
+# Automatically load overlays for detected DSI displays
+display_auto_detect=0
+
+# Automatically load initramfs files, if found
+auto_initramfs=1
+
+# Free up some RAM
+gpu_mem=16
+
+# D2RG UART over SPI
+dtoverlay=sc16is752-spi0-ce0
+
+# Model Specifics
+[pi1]
+kernel=kernel.img
+gpu_freq=100
+
+[pi2]
+kernel=kernel7.img
+gpu_freq=100
+
+[pi3]
+kernel=kernel8.img
+arm_freq=1000
+gpu_freq=100
+
+[pi3+]
+kernel=kernel8.img
+arm_freq=1200
+gpu_freq=100
+
+[pi02]
+cmdline=cmdline02w.txt
+kernel=kernel8.img
+arm_freq=900
+gpu_freq=100
+
+[pi4]
+kernel=kernel8.img
+dtoverlay=vc4-kms-v3d
+max_framebuffers=2
+
+[pi5]
+kernel=kernel8.img
+dtoverlay=vc4-kms-v3d
+max_framebuffers=2
+
+[all]
+hdmi_force_hotplug=1
+disable_overscan=1
+hdmi_group=1
+hdmi_mode=4
+dtparam=i2c_arm=on
+dtparam=spi=on
+dtoverlay=miniuart-bt
+dtparam=uart0=on
+dtparam=uart1=on
+temp_limit=75
