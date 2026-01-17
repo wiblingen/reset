@@ -24,10 +24,10 @@ wpsd-services fullstop
 cd /tmp
 
 rm -rf /usr/local/sbin
-GIT_HTTP_CONNECT_TIMEOUT="10" GIT_HTTP_USER_AGENT="WPSD sbin reset (client-side)" git clone --depth 1 https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-Scripts.git /usr/local/sbin
+GIT_HTTP_CONNECT_TIMEOUT="10" GIT_HTTP_USER_AGENT="WPSD sbin reset (client-side)" git clone --depth 1 https://github.com/wiblingen/WPSD-Scripts.git /usr/local/sbin
 
 rm -rf /usr/local/bin
-GIT_HTTP_CONNECT_TIMEOUT="10" GIT_HTTP_USER_AGENT="WPSD binary reset (client-side)" git clone --depth 1 https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-Binaries.git /usr/local/bin
+GIT_HTTP_CONNECT_TIMEOUT="10" GIT_HTTP_USER_AGENT="WPSD binary reset (client-side)" git clone --depth 1 https://github.com/wiblingen/WPSD-Binaries.git /usr/local/bin
 
 if [ "$fwState" == "enabled" ]; then
     /usr/local/sbin/wpsd-system-manager -efw
@@ -36,7 +36,7 @@ else
 fi
 
 rm -rf /var/www/dashboard
-GIT_HTTP_CONNECT_TIMEOUT="10" GIT_HTTP_USER_AGENT="WPSD webcode reset (client-side)" git clone --depth 1 https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-WebCode.git /var/www/dashboard
+GIT_HTTP_CONNECT_TIMEOUT="10" GIT_HTTP_USER_AGENT="WPSD webcode reset (client-side)" git clone --depth 1 https://github.com/wiblingen/wpsd-webcode.git /var/www/dashboard
 
 # dvmega cast-specific stuff
 castResult=$(isDVmegaCast)
