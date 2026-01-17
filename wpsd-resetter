@@ -10,7 +10,7 @@ fi
 
 if [ ! -e '/usr/local/sbin/.wpsd-common-funcs' ] ; then
     declare -a CURL_OPTIONS=('-Ls' '-A' "Slipstream-Task (server-side) common-funcs Bootstrap")
-    curl "${CURL_OPTIONS[@]}" -o /tmp/wpsd-common-funcs https://wpsd-swd.w0chp.net/WPSD-SWD/WPSD-Scripts/raw/branch/master/.wpsd-common-funcs
+    curl "${CURL_OPTIONS[@]}" -o /tmp/wpsd-common-funcs https://raw.githubusercontent.com/wiblingen/WPSD-Scripts/refs/heads/master/.wpsd-common-funcs
     source /tmp/.wpsd-common-funcs > /dev/null 2>&1
 else 
     source /usr/local/sbin/.wpsd-common-funcs > /dev/null 2>&1
